@@ -1,0 +1,1242 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Coret Gambar</title>
+<meta name="application-name" content="Coret Gambar">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Coret">
+<meta name="theme-color" content="#e8e800">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<script>
+// ── MINI ZIP BUILDER (no external library needed) ─────────
+// Implements ZIP local file headers + central directory in pure JS.
+// Supports deflate-stored (method=0) for simplicity & offline use.
+const MiniZip = {
+  _crc32Table: null,
+  _makeCrcTable() {
+    const t = new Uint32Array(256);
+    for (let i=0;i<256;i++){let c=i;for(let j=0;j<8;j++)c=c&1?(0xEDB88320^(c>>>1)):(c>>>1);t[i]=c;}
+    return t;
+  },
+  crc32(buf) {
+    if (!this._crc32Table) this._crc32Table = this._makeCrcTable();
+    const t = this._crc32Table;
+    let c = 0xFFFFFFFF;
+    for (let i=0;i<buf.length;i++) c=t[(c^buf[i])&0xFF]^(c>>>8);
+    return (c^0xFFFFFFFF)>>>0;
+  },
+  _u16le(n,a,o){ a[o]=n&0xFF;a[o+1]=(n>>8)&0xFF; },
+  _u32le(n,a,o){ a[o]=n&0xFF;a[o+1]=(n>>8)&0xFF;a[o+2]=(n>>16)&0xFF;a[o+3]=(n>>24)&0xFF; },
+  _r16(a,o){ return a[o]|(a[o+1]<<8); },
+  _r32(a,o){ return (a[o]|(a[o+1]<<8)|(a[o+2]<<16)|(a[o+3]<<24))>>>0; },
+
+  // Read ZIP entries — returns [{name, data:Uint8Array}]
+  read(arrayBuf) {
+    const v = new Uint8Array(arrayBuf);
+    const entries = [];
+    let i = 0;
+    while (i < v.length - 4) {
+      // Local file header signature 0x04034B50
+      if (v[i]===0x50&&v[i+1]===0x4B&&v[i+2]===0x03&&v[i+3]===0x04) {
+        const method   = this._r16(v, i+8);
+        const compSize = this._r32(v, i+18);
+        const nameLen  = this._r16(v, i+26);
+        const extraLen = this._r16(v, i+28);
+        const name     = new TextDecoder().decode(v.slice(i+30, i+30+nameLen));
+        const dataStart = i + 30 + nameLen + extraLen;
+        let data;
+        if (method === 0) {
+          // Stored
+          data = v.slice(dataStart, dataStart + compSize);
+        } else if (method === 8) {
+          // Deflate — use DecompressionStream if available
+          try {
+            const ds  = new DecompressionStream('deflate-raw');
+            const w   = ds.writable.getWriter();
+            const r   = ds.readable.getReader();
+            w.write(v.slice(dataStart, dataStart + compSize));
+            w.close();
+            // collect chunks synchronously is not possible — mark async needed
+            data = { _stream: ds, _compressed: v.slice(dataStart, dataStart+compSize) };
+          } catch(e) { data = new Uint8Array(0); }
+        } else {
+          data = new Uint8Array(0);
+        }
+        if (!name.endsWith('/')) entries.push({ name, data, method });
+        i = dataStart + compSize;
+      } else {
+        i++;
+      }
+    }
+    // Resolve deflate streams
+    return Promise.all(entries.map(async e => {
+      if (e.method === 8 && e.data && e.data._compressed) {
+        try {
+          const ds = new DecompressionStream('deflate-raw');
+          const writer = ds.writable.getWriter();
+          writer.write(e.data._compressed); writer.close();
+          const chunks = []; const reader = ds.readable.getReader();
+          while(true){ const {done,value}=await reader.read(); if(done)break; chunks.push(value); }
+          const total = chunks.reduce((s,c)=>s+c.length,0);
+          const out   = new Uint8Array(total);
+          let off = 0; for(const ch of chunks){out.set(ch,off);off+=ch.length;}
+          return { name: e.name, data: out };
+        } catch(_) { return { name: e.name, data: new Uint8Array(0) }; }
+      }
+      return { name: e.name, data: e.data };
+    }));
+  },
+
+  async build(files) {
+    // files = [{name:string, blob:Blob}]
+    const enc = new TextEncoder();
+    const localHeaders = [];
+    const datas = [];
+    let offset = 0;
+
+    for (const f of files) {
+      const nameBuf = enc.encode(f.name);
+      const dataBuf = new Uint8Array(await f.blob.arrayBuffer());
+      const crc     = this.crc32(dataBuf);
+      const size    = dataBuf.length;
+
+      // Local file header (30 bytes + name)
+      const lh = new Uint8Array(30 + nameBuf.length);
+      // Signature
+      lh[0]=0x50;lh[1]=0x4B;lh[2]=0x03;lh[3]=0x04;
+      this._u16le(20,lh,4);   // version needed
+      this._u16le(0,lh,6);    // flags
+      this._u16le(0,lh,8);    // compression: stored
+      this._u16le(0,lh,10);   // mod time
+      this._u16le(0,lh,12);   // mod date
+      this._u32le(crc,lh,14);
+      this._u32le(size,lh,18);
+      this._u32le(size,lh,22);
+      this._u16le(nameBuf.length,lh,26);
+      this._u16le(0,lh,28);   // extra length
+      lh.set(nameBuf,30);
+
+      localHeaders.push({ lh, crc, size, nameBuf, offset });
+      datas.push(dataBuf);
+      offset += lh.length + size;
+    }
+
+    // Central directory
+    const cdParts = [];
+    let cdSize = 0;
+    for (let i=0;i<files.length;i++) {
+      const { lh, crc, size, nameBuf, offset: lhOffset } = localHeaders[i];
+      const cd = new Uint8Array(46 + nameBuf.length);
+      cd[0]=0x50;cd[1]=0x4B;cd[2]=0x01;cd[3]=0x02;
+      this._u16le(20,cd,4);  // version made by
+      this._u16le(20,cd,6);  // version needed
+      this._u16le(0,cd,8);   // flags
+      this._u16le(0,cd,10);  // compression
+      this._u16le(0,cd,12);  // mod time
+      this._u16le(0,cd,14);  // mod date
+      this._u32le(crc,cd,16);
+      this._u32le(size,cd,20);
+      this._u32le(size,cd,24);
+      this._u16le(nameBuf.length,cd,28);
+      this._u16le(0,cd,30);  // extra
+      this._u16le(0,cd,32);  // comment
+      this._u16le(0,cd,34);  // disk start
+      this._u16le(0,cd,36);  // int attr
+      this._u32le(0,cd,38);  // ext attr
+      this._u32le(lhOffset,cd,42);
+      cd.set(nameBuf,46);
+      cdParts.push(cd);
+      cdSize += cd.length;
+    }
+
+    // End of central directory
+    const eocd = new Uint8Array(22);
+    eocd[0]=0x50;eocd[1]=0x4B;eocd[2]=0x05;eocd[3]=0x06;
+    this._u16le(0,eocd,4);
+    this._u16le(0,eocd,6);
+    this._u16le(files.length,eocd,8);
+    this._u16le(files.length,eocd,10);
+    this._u32le(cdSize,eocd,12);
+    this._u32le(offset,eocd,16);
+    this._u16le(0,eocd,20);
+
+    // Concatenate everything
+    const total = offset + cdSize + eocd.length;
+    const out   = new Uint8Array(total);
+    let pos = 0;
+    for (let i=0;i<files.length;i++) {
+      out.set(localHeaders[i].lh, pos); pos += localHeaders[i].lh.length;
+      out.set(datas[i], pos);           pos += datas[i].length;
+    }
+    for (const cd of cdParts) { out.set(cd, pos); pos += cd.length; }
+    out.set(eocd, pos);
+
+    return new Blob([out], { type: 'application/zip' });
+  }
+};
+</script>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{background:#111;display:flex;flex-direction:column;height:100dvh;overflow:hidden;font-family:system-ui,sans-serif;user-select:none}
+
+  /* TOP BAR */
+  .topbar{display:flex;align-items:center;padding:6px 8px;background:#1a1a1a;border-bottom:1px solid #2a2a2a;flex-shrink:0;gap:4px;flex-wrap:wrap}
+  .btn{padding:7px 10px;border-radius:8px;border:none;font-size:11px;font-weight:700;cursor:pointer;white-space:nowrap;flex-shrink:0;transition:transform .1s,opacity .15s}
+  .btn:active{transform:scale(.92);opacity:.8}
+  .btn-open{background:#e8e800;color:#111}
+  .btn-zip{background:#2a3f5f;color:#7fc4ff}
+  .btn-undo{background:#333;color:#fff;min-width:34px;padding:7px 8px}
+  .btn-redo{background:#333;color:#fff;min-width:34px;padding:7px 8px}
+  .btn[disabled]{opacity:.3;pointer-events:none}
+  .mode-wrap{display:flex;background:#2a2a2a;border-radius:8px;padding:3px;gap:2px;flex-shrink:0}
+  .mode-btn{padding:4px 9px;border-radius:6px;border:none;font-size:13px;cursor:pointer;background:transparent;color:#777;transition:all .2s;font-weight:700}
+  .mode-btn.active{background:#e8e800;color:#111}
+  .spacer{flex:1;min-width:4px}
+  .undo-info{color:#555;font-size:10px;font-family:monospace;white-space:nowrap;flex-shrink:0}
+  /* Layar sangat kecil (<360px): sembunyikan undo-info, kompreskan lebih */
+  @media(max-width:360px){
+    .topbar{gap:3px;padding:5px 6px}
+    .btn{padding:6px 7px;font-size:10px}
+    .undo-info{display:none}
+    .mode-btn{padding:4px 7px}
+  }
+
+  /* CANVAS */
+  .canvas-wrap{flex:1;overflow:hidden;position:relative;background:#222;touch-action:none;min-height:0}
+  .placeholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:#555;pointer-events:none;z-index:1}
+  .placeholder .big{font-size:52px}
+  .placeholder p{font-size:13px;text-align:center;padding:0 20px}
+  #canvasContainer{position:absolute;top:0;left:0;transform-origin:0 0;will-change:transform}
+  canvas{display:block;image-rendering:auto;cursor:crosshair}
+  .hint{position:absolute;top:8px;left:50%;transform:translateX(-50%);background:rgba(232,232,0,.12);border:1px solid rgba(232,232,0,.3);color:#e8e800;font-size:10px;font-weight:600;padding:4px 12px;border-radius:20px;pointer-events:none;white-space:nowrap;z-index:10;display:none}
+  .zoom-badge{position:absolute;bottom:10px;right:10px;background:rgba(0,0,0,.65);color:#e8e800;font-size:11px;font-family:monospace;font-weight:700;padding:4px 9px;border-radius:12px;pointer-events:none;z-index:10;opacity:0;transition:opacity .3s}
+  .zoom-badge.show{opacity:1}
+
+  /* eyedropper palette popup */
+  .eyedrop-popup{
+    position:absolute;pointer-events:none;z-index:30;display:none;
+    transform:translate(-50%,-100%) translateY(-18px);
+    filter:drop-shadow(0 4px 16px rgba(0,0,0,.7));
+  }
+  .eyedrop-popup .ep-wrap{
+    background:#1a1a1a;
+    border:1.5px solid #444;
+    border-radius:14px;
+    padding:8px 8px 6px;
+    display:flex;flex-direction:column;align-items:center;gap:6px;
+    min-width:160px;
+  }
+  /* magnified center color */
+  .ep-center{
+    width:48px;height:48px;border-radius:50%;
+    border:3px solid #fff;
+    box-shadow:0 0 0 2px #000;
+    flex-shrink:0;
+  }
+  .ep-hex{
+    font-family:monospace;font-size:11px;font-weight:700;
+    color:#e8e800;letter-spacing:1px;
+  }
+  /* swatches grid — nearby colors */
+  .ep-swatches{
+    display:flex;gap:4px;align-items:center;flex-wrap:wrap;
+    justify-content:center;max-width:160px;
+  }
+  .ep-swatch{
+    width:22px;height:22px;border-radius:5px;
+    border:2px solid #333;cursor:pointer;flex-shrink:0;
+    transition:transform .1s,border-color .1s;
+  }
+  .ep-swatch.selected{
+    border-color:#e8e800;transform:scale(1.25);
+    box-shadow:0 0 0 1px #000;
+    z-index:1;position:relative;
+  }
+  /* pointer arrow */
+  .ep-arrow{
+    width:0;height:0;
+    border-left:8px solid transparent;
+    border-right:8px solid transparent;
+    border-top:10px solid #444;
+    margin-top:-1px;
+  }
+
+  /* loading */
+  .loading{position:absolute;inset:0;background:rgba(17,17,17,.85);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:50;gap:12px}
+  .loading-bar-wrap{width:200px;height:6px;background:#2a2a2a;border-radius:3px;overflow:hidden}
+  .loading-bar{height:100%;background:#e8e800;border-radius:3px;transition:width .15s}
+  .loading-txt{color:#e8e800;font-size:12px;font-weight:700;font-family:monospace}
+
+  /* BOTTOM PANEL */
+  .bottom-panel{background:#1a1a1a;border-top:1px solid #2a2a2a;flex-shrink:0;display:flex;flex-direction:column}
+
+  /* brush rows */
+  .brush-row{display:flex;align-items:center;gap:7px;padding:8px 12px 6px}
+  .brush-row2{display:flex;align-items:center;gap:7px;padding:0 12px 8px}
+
+  .color-btn{width:32px;height:32px;border-radius:50%;border:3px solid #333;cursor:pointer;flex-shrink:0;transition:border-color .15s,transform .12s}
+  .color-btn.active{border-color:#e8e800;transform:scale(1.18)}
+  .tool-btn{width:32px;height:32px;border-radius:50%;border:2px solid #444;background:#2a2a2a;cursor:pointer;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:14px;transition:border-color .15s,transform .12s,background .15s}
+  .tool-btn.active{border-color:#e8e800;background:#3a3a00;transform:scale(1.1)}
+  .tool-btn:active{transform:scale(.9)}
+
+  .slider-wrap{flex:1;display:flex;align-items:center;gap:6px;min-width:0}
+  .slider-wrap label{color:#aaa;font-size:10px;white-space:nowrap;min-width:26px}
+  input[type=range]{flex:1;-webkit-appearance:none;height:4px;border-radius:2px;background:#444;outline:none;min-width:0}
+  input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;border-radius:50%;background:#e8e800;cursor:pointer;box-shadow:0 2px 8px rgba(232,232,0,.4)}
+  /* opacity slider — dimmer accent */
+  .opacity-slider::-webkit-slider-thumb{background:#aaa;box-shadow:0 2px 6px rgba(0,0,0,.4)}
+  .slider-val{color:#e8e800;font-size:11px;font-weight:700;font-family:monospace;min-width:28px;text-align:right}
+  .slider-val-dim{color:#aaa}
+
+  .brush-preview{width:38px;height:38px;display:flex;align-items:center;justify-content:center;background:#2a2a2a;border-radius:7px;flex-shrink:0;overflow:hidden;position:relative}
+  /* checkerboard for opacity preview */
+  .brush-preview::before{content:'';position:absolute;inset:0;background-image:linear-gradient(45deg,#333 25%,transparent 25%),linear-gradient(-45deg,#333 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#333 75%),linear-gradient(-45deg,transparent 75%,#333 75%);background-size:8px 8px;background-position:0 0,0 4px,4px -4px,-4px 0}
+  .brush-dot{border-radius:50%;transition:width .08s,height .08s,background .1s,opacity .1s;position:relative;z-index:1}
+  .btn-fit{background:#333;color:#e8e800;font-size:11px;padding:5px 9px;border-radius:7px;border:none;cursor:pointer;flex-shrink:0;font-weight:700}
+  .btn-fit:active{transform:scale(.92)}
+
+  /* NAV ROW */
+  .nav-row{display:flex;align-items:stretch;border-top:1px solid #2a2a2a}
+  .nav-btn{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:9px 6px;border:none;background:#1f1f1f;cursor:pointer;transition:background .15s}
+  .nav-btn:active{background:#2a2a2a}
+  .nav-btn:disabled{opacity:.3;pointer-events:none}
+  .nav-icon{font-size:18px;line-height:1}
+  .nav-label{font-size:10px;font-weight:700;color:#aaa;white-space:nowrap}
+  .nav-sub{font-size:9px;color:#555;white-space:nowrap;font-family:monospace;max-width:90px;overflow:hidden;text-overflow:ellipsis}
+  .nav-divider{width:1px;background:#2a2a2a;flex-shrink:0}
+
+  /* DL ROW */
+  .dl-row{display:flex;border-top:1px solid #2a2a2a}
+  .dl-btn{flex:1;display:flex;align-items:center;justify-content:center;gap:5px;padding:10px 6px;border:none;cursor:pointer;font-size:12px;font-weight:700;transition:background .15s}
+  .dl-btn:active{filter:brightness(.75)}
+  .dl-btn-single{background:#1a2e1a;color:#7fff7f}
+  .dl-btn-zip{background:#1a1f2e;color:#7fc4ff}
+  .dl-divider{width:1px;background:#2a2a2a;flex-shrink:0}
+
+  #fileInput{display:none}
+</style>
+</head>
+<body>
+
+<!-- TOP BAR -->
+<div class="topbar">
+  <button class="btn btn-open" onclick="document.getElementById('fileInput').click()">📁 Buka</button>
+  <div class="mode-wrap">
+    <button class="mode-btn active" id="btn-draw" onclick="setMode('draw')">✏️</button>
+    <button class="mode-btn"        id="btn-zoom" onclick="setMode('zoom')">🔍</button>
+  </div>
+  <button class="btn btn-undo" id="btnUndo" onclick="undo()" disabled>↩</button>
+  <button class="btn btn-redo" id="btnRedo" onclick="redo()" disabled>↪</button>
+  <span class="undo-info" id="undoInfo">–</span>
+  <div class="spacer"></div>
+  <button class="btn btn-zip" onclick="saveAllZip()">🗜 ZIP</button>
+</div>
+
+<!-- CANVAS AREA -->
+<div class="canvas-wrap" id="wrap">
+  <div class="placeholder" id="placeholder">
+    <div class="big">🖼️</div>
+    <p>Buka gambar atau ZIP<br>untuk mulai coret</p>
+  </div>
+  <div id="canvasContainer">
+    <canvas id="c"></canvas>
+  </div>
+  <div class="hint" id="hint"></div>
+  <div class="zoom-badge" id="zoomBadge">100%</div>
+  <div class="eyedrop-popup" id="eyedropPopup">
+    <div class="ep-wrap">
+      <div style="display:flex;align-items:center;gap:10px;width:100%">
+        <div class="ep-center" id="epCenter"></div>
+        <div style="display:flex;flex-direction:column;gap:2px">
+          <div style="font-size:9px;color:#666;font-family:monospace">PILIH WARNA</div>
+          <div class="ep-hex" id="epHex">#ffffff</div>
+          <div style="font-size:9px;color:#555">↑ angkat jari = pilih</div>
+        </div>
+      </div>
+      <div class="ep-swatches" id="epSwatches"></div>
+    </div>
+    <div class="ep-arrow"></div>
+  </div>
+  <div class="loading" id="loadingOverlay" style="display:none">
+    <div class="loading-txt" id="loadingTxt">Memuat...</div>
+    <div class="loading-bar-wrap"><div class="loading-bar" id="loadingBar" style="width:0%"></div></div>
+  </div>
+</div>
+
+<!-- BOTTOM PANEL -->
+<div class="bottom-panel">
+
+  <!-- Row 1: colors + size -->
+  <div class="brush-row">
+    <div class="color-btn active" id="cb-white" style="background:#fff;box-shadow:0 0 0 1px #555" onclick="setColor('#ffffff','white')"></div>
+    <div class="color-btn" id="cb-black" style="background:#000;box-shadow:0 0 0 1px #555" onclick="setColor('#000000','black')"></div>
+    <div class="color-btn" id="cb-custom" style="background:#888;box-shadow:0 0 0 1px #555" onclick="pickCustom()"></div>
+    <div class="tool-btn" id="btnEye" onclick="toggleEyedropper()">🩸</div>
+    <div class="slider-wrap">
+      <label>Size</label>
+      <input type="range" id="sizeSlider" min="1" max="80" value="45" oninput="updateBrush()">
+      <span class="slider-val" id="sizeVal">45</span>
+    </div>
+    <div class="brush-preview" id="brushPreview">
+      <div class="brush-dot" id="brushDot"></div>
+    </div>
+    <button class="btn-fit" onclick="fitCanvas()">⊡</button>
+  </div>
+
+  <!-- Row 2: opacity -->
+  <div class="brush-row2">
+    <div style="width:32px;flex-shrink:0"></div><!-- spacer align -->
+    <div style="width:32px;flex-shrink:0"></div>
+    <div style="width:32px;flex-shrink:0"></div>
+    <div style="width:32px;flex-shrink:0"></div>
+    <div class="slider-wrap">
+      <label>Opacity</label>
+      <input type="range" class="opacity-slider" id="opacitySlider" min="1" max="100" value="100" oninput="updateBrush()">
+      <span class="slider-val slider-val-dim" id="opacityVal">100%</span>
+    </div>
+    <div style="width:38px;flex-shrink:0"></div>
+    <div style="width:38px;flex-shrink:0"></div>
+  </div>
+
+  <!-- Nav row -->
+  <div class="nav-row">
+    <button class="nav-btn" id="navPrev" onclick="navTo(-1)" disabled>
+      <span class="nav-icon">◀</span>
+      <span class="nav-label">Sebelumnya</span>
+      <span class="nav-sub" id="prevLabel">–</span>
+    </button>
+    <div class="nav-divider"></div>
+    <button class="nav-btn" style="flex:.8;background:#161616;cursor:default;pointer-events:none">
+      <span style="font-size:13px;font-weight:700;color:#e8e800;font-family:monospace" id="navCounter">–/–</span>
+      <span style="font-size:10px;color:#888;max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" id="navName">–</span>
+    </button>
+    <div class="nav-divider"></div>
+    <button class="nav-btn" id="navNext" onclick="navTo(1)" disabled>
+      <span class="nav-icon">▶</span>
+      <span class="nav-label">Selanjutnya</span>
+      <span class="nav-sub" id="nextLabel">–</span>
+    </button>
+  </div>
+
+  <!-- Download row -->
+  <div class="dl-row">
+    <button class="dl-btn dl-btn-single" onclick="saveCurrent()">💾 Simpan Gambar Ini</button>
+    <div class="dl-divider"></div>
+    <button class="dl-btn dl-btn-zip" onclick="saveAllZip()">🗜 ZIP Semua</button>
+  </div>
+
+</div>
+
+<input type="file" id="fileInput" accept="image/png,image/jpeg,image/jpg,image/webp,.zip" multiple onchange="loadFiles(this)">
+
+<script>
+// ── STATE ─────────────────────────────────────────────────
+const wrap      = document.getElementById('wrap');
+const container = document.getElementById('canvasContainer');
+const c         = document.getElementById('c');
+const ctx       = c.getContext('2d', { willReadFrequently: true });
+
+let color          = '#ffffff';
+let activeColorKey = 'white';
+let lastPickedColor = '#888888';
+let brushSize    = 45;
+let brushOpacity = 1.0;   // 0..1
+let mode         = 'draw';
+let eyedropperOn = false;
+
+let images    = [];
+let activeIdx = -1;
+
+// Transform
+let panX = 0, panY = 0, zoom = 1;
+let zoomBadgeTimer = null;
+
+// Drawing state
+let drawing      = false;
+let strokePoints = [];   // accumulated canvas-coord points for current stroke
+
+// Touch state
+let touches0 = [];   // snapshot of touches at touchstart
+let pinching  = false;
+let lastPinchDist = 0, lastPinchMX = 0, lastPinchMY = 0;
+let lastSingleX = 0, lastSingleY = 0;
+
+// Mouse state
+let mousePanning = false, mouseLastX = 0, mouseLastY = 0;
+
+// ── TRANSFORM ─────────────────────────────────────────────
+function applyTransform() {
+  container.style.transform = `translate(${panX}px,${panY}px) scale(${zoom})`;
+  showZoomBadge();
+}
+
+function showZoomBadge() {
+  const badge = document.getElementById('zoomBadge');
+  badge.textContent = Math.round(zoom * 100) + '%';
+  badge.classList.add('show');
+  clearTimeout(zoomBadgeTimer);
+  zoomBadgeTimer = setTimeout(() => badge.classList.remove('show'), 1200);
+}
+
+function fitCanvas(animate) {
+  if (activeIdx < 0) return;
+  const ww = wrap.clientWidth, wh = wrap.clientHeight;
+  zoom = Math.min(ww / c.width, wh / c.height) * 0.95;
+  panX = (ww - c.width  * zoom) / 2;
+  panY = (wh - c.height * zoom) / 2;
+  if (animate) {
+    container.style.transition = 'transform .22s ease';
+    applyTransform();
+    setTimeout(() => container.style.transition = '', 250);
+  } else {
+    container.style.transition = '';
+    applyTransform();
+  }
+}
+
+function zoomAt(sx, sy, factor) {
+  const newZoom = Math.min(30, Math.max(0.05, zoom * factor));
+  panX = sx - (sx - panX) * (newZoom / zoom);
+  panY = sy - (sy - panY) * (newZoom / zoom);
+  zoom = newZoom;
+  container.style.transition = '';
+  applyTransform();
+}
+
+window.addEventListener('resize', () => { if (activeIdx >= 0) fitCanvas(false); });
+
+// Screen → canvas pixel
+function toCanvas(sx, sy) {
+  const rect = container.getBoundingClientRect();
+  return {
+    x: (sx - rect.left) / zoom,
+    y: (sy - rect.top)  / zoom
+  };
+}
+
+// ── LOAD FILES ────────────────────────────────────────────
+function loadFiles(input) {
+  const files = Array.from(input.files); input.value = '';
+  if (!files.length) return;
+  const zips = files.filter(f => f.name.toLowerCase().endsWith('.zip'));
+  const imgs = files.filter(f => !f.name.toLowerCase().endsWith('.zip'));
+  processImageFiles(imgs, () => processZips(zips, 0));
+}
+
+function processImageFiles(files, done) {
+  if (!files.length) { done(); return; }
+  loadImageQueue(files, 0, done);
+}
+
+function loadImageQueue(files, idx, done) {
+  if (idx >= files.length) { hideLoading(); done(); return; }
+  showLoading(`Memuat gambar ${idx+1}/${files.length}`, (idx / files.length) * 100);
+  const url = URL.createObjectURL(files[idx]);
+  const img = new Image();
+  img.onload = () => {
+    addImageEntry(img, files[idx].name);
+    URL.revokeObjectURL(url);
+    requestAnimationFrame(() => loadImageQueue(files, idx+1, done));
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); loadImageQueue(files, idx+1, done); };
+  img.src = url;
+}
+
+async function processZips(zips, idx) {
+  if (idx >= zips.length) { hideLoading(); updateNav(); return; }
+  showLoading(`Membuka ZIP ${idx+1}/${zips.length}…`, 0);
+  try {
+    const entries = await MiniZip.read(await zips[idx].arrayBuffer());
+    const imgEntries = entries.filter(e => /\.(png|jpe?g|webp|bmp)$/i.test(e.name));
+    for (let i = 0; i < imgEntries.length; i++) {
+      showLoading(`ZIP: ${imgEntries[i].name} (${i+1}/${imgEntries.length})`, (i/imgEntries.length)*100);
+      const blob = new Blob([imgEntries[i].data]);
+      await new Promise(res => {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => { addImageEntry(img, imgEntries[i].name); URL.revokeObjectURL(url); res(); };
+        img.onerror = () => { URL.revokeObjectURL(url); res(); };
+        img.src = url;
+      });
+    }
+  } catch(e) { console.warn('ZIP error', e); }
+  processZips(zips, idx+1);
+}
+
+function addImageEntry(img, name) {
+  const oc = document.createElement('canvas');
+  oc.width = img.width; oc.height = img.height;
+  oc.getContext('2d').drawImage(img, 0, 0);
+  const baseName = name.replace(/.*[\\/]/, '').replace(/\.[^.]+$/, '');
+  const snap = oc.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, oc.width, oc.height);
+  images.push({ name: baseName, offCanvas: oc, history: [snap], histIdx: 0 });
+  const wasEmpty = images.length === 1;
+  updateNav();
+  if (wasEmpty) switchTo(0);
+  document.getElementById('placeholder').style.display = 'none';
+}
+
+// ── SWITCH IMAGE ──────────────────────────────────────────
+function switchTo(idx) {
+  // Flush current canvas to its history slot before leaving
+  if (activeIdx >= 0 && activeIdx < images.length) {
+    const cur = images[activeIdx];
+    cur.history[cur.histIdx] = ctx.getImageData(0, 0, c.width, c.height);
+  }
+  activeIdx = idx;
+  const entry = images[idx];
+  c.width  = entry.offCanvas.width;
+  c.height = entry.offCanvas.height;
+  ctx.putImageData(entry.history[entry.histIdx], 0, 0);
+  document.getElementById('placeholder').style.display = 'none';
+  document.getElementById('hint').style.display = '';
+  fitCanvas(false);
+  updateUndoInfo();
+  updateNav();
+}
+
+function navTo(dir) {
+  const next = activeIdx + dir;
+  if (next >= 0 && next < images.length) switchTo(next);
+}
+
+function updateNav() {
+  const total = images.length, cur = activeIdx;
+  document.getElementById('navCounter').textContent = total > 0 ? `${cur+1} / ${total}` : '–/–';
+  document.getElementById('navName').textContent    = total > 0 ? (images[cur]?.name || '–') : '–';
+  document.getElementById('navPrev').disabled = cur <= 0;
+  document.getElementById('navNext').disabled = cur >= total - 1 || total === 0;
+  document.getElementById('prevLabel').textContent = cur > 0          ? images[cur-1].name : '–';
+  document.getElementById('nextLabel').textContent = cur < total - 1  ? images[cur+1].name : '–';
+}
+
+// ── DRAW — accumulate points, redraw full stroke each frame ───
+// Strategy: collect all points of current stroke, redraw the
+// whole stroke on a transparent overlay each rAF tick using
+// midpoint-bezier chaining. This gives perfectly smooth curves
+// with zero jitter or visible segments.
+
+let rafPending = false;
+
+function setupCtx() {
+  ctx.globalAlpha = brushOpacity;
+  ctx.strokeStyle = color;
+  ctx.fillStyle   = color;
+  ctx.lineWidth   = brushSize;
+  ctx.lineCap     = 'round';
+  ctx.lineJoin    = 'round';
+}
+
+function startDraw(sx, sy) {
+  if (activeIdx < 0) return;
+  saveHistory();          // snapshot before stroke
+  drawing      = true;
+  strokePoints = [];
+  const p = toCanvas(sx, sy);
+  strokePoints.push(p);
+  // Draw initial dot so single tap registers
+  setupCtx();
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, brushSize / 2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function continueDraw(sx, sy) {
+  if (!drawing) return;
+  const p = toCanvas(sx, sy);
+  // Skip duplicate / near-duplicate points
+  const last = strokePoints[strokePoints.length - 1];
+  if (Math.hypot(p.x - last.x, p.y - last.y) < 0.5) return;
+  strokePoints.push(p);
+  if (!rafPending) {
+    rafPending = true;
+    requestAnimationFrame(renderStroke);
+  }
+}
+
+function renderStroke() {
+  rafPending = false;
+  if (!drawing || strokePoints.length < 2) return;
+
+  const pts = strokePoints;
+
+  // Restore canvas to state before this stroke, then redraw entire stroke.
+  // This avoids opacity overlap artifacts when brushOpacity < 1.
+  const e = images[activeIdx];
+  // The history slot [histIdx] holds the snapshot from before this stroke
+  ctx.globalAlpha = 1;
+  ctx.putImageData(e.history[e.histIdx], 0, 0);
+
+  setupCtx();
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+
+  if (pts.length === 2) {
+    ctx.lineTo(pts[1].x, pts[1].y);
+  } else {
+    // Midpoint chaining: smooth quadratic bezier through all points
+    for (let i = 1; i < pts.length - 1; i++) {
+      const mx = (pts[i].x + pts[i+1].x) / 2;
+      const my = (pts[i].y + pts[i+1].y) / 2;
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+    }
+    // Last segment to exact end point
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, last.y);
+  }
+
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+function endDraw(sx, sy) {
+  if (!drawing) return;
+  if (sx !== undefined && sy !== undefined) {
+    const p = toCanvas(sx, sy);
+    const last = strokePoints[strokePoints.length - 1];
+    if (Math.hypot(p.x - last.x, p.y - last.y) >= 0.5) strokePoints.push(p);
+  }
+  // Final render
+  rafPending = false;
+  renderStroke();
+  drawing = false;
+  ctx.globalAlpha = 1;
+}
+
+// ── TOUCH EVENTS ──────────────────────────────────────────
+// Fix: tunda startDraw ~80ms. Kalau jari kedua datang dalam waktu itu
+// → batalkan draw, masuk pinch. Ini menghilangkan "brush nyasar saat zoom".
+let pendingDrawTimer  = null;
+let pendingDrawX      = 0;
+let pendingDrawY      = 0;
+
+function cancelPendingDraw() {
+  if (pendingDrawTimer) { clearTimeout(pendingDrawTimer); pendingDrawTimer = null; }
+}
+
+wrap.addEventListener('touchstart', e => {
+  e.preventDefault();
+  if (activeIdx < 0) return;
+
+  if (e.touches.length >= 2) {
+    // Cancel any pending draw — user is pinching
+    cancelPendingDraw();
+    // Also rollback if stroke accidentally started
+    if (drawing) {
+      const entry = images[activeIdx];
+      ctx.globalAlpha = 1;
+      ctx.putImageData(entry.history[entry.histIdx], 0, 0);
+      drawing = false; strokePoints = [];
+    }
+    pinching      = true;
+    lastPinchDist = getTouchDist(e.touches);
+    lastPinchMX   = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    lastPinchMY   = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    return;
+  }
+
+  // Single finger
+  pinching = false;
+  const tx = e.touches[0].clientX, ty = e.touches[0].clientY;
+
+  if (eyedropperOn) {
+    showEyedropPreview(tx, ty);
+    return;
+  }
+
+  if (mode === 'draw') {
+    // Delay draw start — wait to see if second finger arrives
+    pendingDrawX = tx; pendingDrawY = ty;
+    cancelPendingDraw();
+    pendingDrawTimer = setTimeout(() => {
+      pendingDrawTimer = null;
+      if (!pinching && drawing === false) startDraw(pendingDrawX, pendingDrawY);
+    }, 80);
+  } else {
+    lastSingleX = tx; lastSingleY = ty;
+  }
+}, { passive: false });
+
+wrap.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (activeIdx < 0) return;
+
+  if (e.touches.length >= 2) {
+    // Second finger arrived — cancel pending draw
+    cancelPendingDraw();
+    if (!pinching) {
+      if (drawing) {
+        // Rollback accidental stroke
+        const entry = images[activeIdx];
+        ctx.globalAlpha = 1;
+        ctx.putImageData(entry.history[entry.histIdx], 0, 0);
+        drawing = false; strokePoints = [];
+      }
+      pinching      = true;
+      lastPinchDist = getTouchDist(e.touches);
+      lastPinchMX   = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      lastPinchMY   = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    }
+    const d  = getTouchDist(e.touches);
+    const mx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    const my = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    zoomAt(mx, my, d / lastPinchDist);
+    panX += mx - lastPinchMX;
+    panY += my - lastPinchMY;
+    applyTransform();
+    lastPinchDist = d; lastPinchMX = mx; lastPinchMY = my;
+    return;
+  }
+
+  // Single finger move
+  if (pinching) { pinching = false; return; }
+
+  const tx = e.touches[0].clientX, ty = e.touches[0].clientY;
+
+  if (eyedropperOn) {
+    showEyedropPreview(tx, ty);
+    return;
+  }
+
+  if (mode === 'draw') {
+    // If still in pending state, update pending pos + flush immediately
+    // (finger moved = definitely drawing intent, don't wait)
+    if (pendingDrawTimer) {
+      cancelPendingDraw();
+      startDraw(tx, ty);
+    } else {
+      continueDraw(tx, ty);
+    }
+  } else {
+    panX += tx - lastSingleX; panY += ty - lastSingleY;
+    lastSingleX = tx; lastSingleY = ty;
+    applyTransform();
+  }
+}, { passive: false });
+
+wrap.addEventListener('touchend', e => {
+  e.preventDefault();
+  cancelPendingDraw();
+  if (e.touches.length < 2) pinching = false;
+  if (e.touches.length === 0) {
+    const t = e.changedTouches[0];
+    if (eyedropperOn) {
+      commitEyedrop(t.clientX, t.clientY);
+    } else {
+      endDraw(t.clientX, t.clientY);
+    }
+    document.getElementById('eyedropPopup').style.display = 'none';
+  }
+}, { passive: false });
+
+function getTouchDist(t) {
+  return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+}
+
+// ── MOUSE EVENTS ──────────────────────────────────────────
+wrap.addEventListener('mousedown', e => {
+  if (activeIdx < 0) return;
+  if (eyedropperOn) { showEyedropPreview(e.clientX, e.clientY); return; }
+  if (mode === 'draw') startDraw(e.clientX, e.clientY);
+  else { mousePanning = true; mouseLastX = e.clientX; mouseLastY = e.clientY; c.style.cursor = 'grabbing'; }
+});
+
+window.addEventListener('mousemove', e => {
+  if (eyedropperOn && activeIdx >= 0) {
+    showEyedropPreview(e.clientX, e.clientY); return;
+  }
+  if (mode === 'draw') continueDraw(e.clientX, e.clientY);
+  else if (mousePanning) {
+    panX += e.clientX - mouseLastX; panY += e.clientY - mouseLastY;
+    mouseLastX = e.clientX; mouseLastY = e.clientY;
+    applyTransform();
+  }
+});
+
+window.addEventListener('mouseup', e => {
+  if (eyedropperOn) { commitEyedrop(e.clientX, e.clientY); return; }
+  endDraw(e.clientX, e.clientY);
+  mousePanning = false;
+  if (!eyedropperOn && mode === 'zoom') c.style.cursor = 'grab';
+});
+
+wrap.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (activeIdx < 0) return;
+  zoomAt(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 0.89);
+}, { passive: false });
+
+// ── EYEDROPPER ────────────────────────────────────────────
+// Shows a popup with: center = exact color under finger,
+// swatches = grid of nearby distinct colors for easy picking.
+
+let eyeHoveredColor = '#ffffff';  // color currently highlighted in popup
+
+function toggleEyedropper() {
+  eyedropperOn = !eyedropperOn;
+  document.getElementById('btnEye').classList.toggle('active', eyedropperOn);
+  document.getElementById('hint').textContent = eyedropperOn
+    ? '🩸 Geser → pilih warna, angkat jari = pakai'
+    : (mode === 'draw' ? '✏️ Coret — cubit 2 jari zoom' : '🔍 Zoom — seret geser');
+  if (!eyedropperOn) {
+    document.getElementById('eyedropPopup').style.display = 'none';
+  }
+}
+
+function pickColorAt(sx, sy) {
+  const p = toCanvas(sx, sy);
+  const x = Math.round(Math.max(0, Math.min(c.width-1,  p.x)));
+  const y = Math.round(Math.max(0, Math.min(c.height-1, p.y)));
+  const d = ctx.getImageData(x, y, 1, 1).data;
+  return '#' + [d[0], d[1], d[2]].map(v => v.toString(16).padStart(2,'0')).join('');
+}
+
+// Sample a region around (sx,sy) and return array of distinct nearby colors
+function sampleNearbyColors(sx, sy, count = 14) {
+  const p   = toCanvas(sx, sy);
+  const cx  = Math.round(Math.max(0, Math.min(c.width-1,  p.x)));
+  const cy  = Math.round(Math.max(0, Math.min(c.height-1, p.y)));
+  // Sample in a spiral pattern around center, radius up to ~40px canvas coords
+  const radius = Math.max(8, Math.round(30 / zoom));
+  const step   = Math.max(2, Math.round(radius / 4));
+  const seen   = [];
+
+  for (let dy = -radius; dy <= radius; dy += step) {
+    for (let dx = -radius; dx <= radius; dx += step) {
+      if (dx*dx + dy*dy > radius*radius) continue;
+      const px = Math.round(Math.max(0, Math.min(c.width-1,  cx + dx)));
+      const py = Math.round(Math.max(0, Math.min(c.height-1, cy + dy)));
+      const d  = ctx.getImageData(px, py, 1, 1).data;
+      const hex = '#' + [d[0],d[1],d[2]].map(v => v.toString(16).padStart(2,'0')).join('');
+      // Keep if visually distinct from all already seen (> ~15 color distance)
+      const isNew = seen.every(s => colorDist(hex, s) > 18);
+      if (isNew) seen.push(hex);
+      if (seen.length >= count) break;
+    }
+    if (seen.length >= count) break;
+  }
+  return seen;
+}
+
+function colorDist(a, b) {
+  const ra=parseInt(a.slice(1,3),16), ga=parseInt(a.slice(3,5),16), ba=parseInt(a.slice(5,7),16);
+  const rb=parseInt(b.slice(1,3),16), gb=parseInt(b.slice(3,5),16), bb=parseInt(b.slice(5,7),16);
+  return Math.sqrt((ra-rb)**2 + (ga-gb)**2 + (ba-bb)**2);
+}
+
+function showEyedropPreview(sx, sy) {
+  if (!eyedropperOn || activeIdx < 0) return;
+  const popup  = document.getElementById('eyedropPopup');
+  const rect   = wrap.getBoundingClientRect();
+
+  const centerCol = pickColorAt(sx, sy);
+  eyeHoveredColor = centerCol;
+
+  // Position popup above finger, keep inside viewport horizontally
+  let left = sx - rect.left;
+  let top  = sy - rect.top;
+  popup.style.display = 'block';
+  // Clamp horizontally
+  const popW = 180;
+  left = Math.max(popW/2 + 6, Math.min(rect.width - popW/2 - 6, left));
+  popup.style.left = left + 'px';
+  popup.style.top  = top  + 'px';
+
+  // Update center swatch + hex
+  document.getElementById('epCenter').style.background = centerCol;
+  document.getElementById('epHex').textContent = centerCol.toUpperCase();
+
+  // Build nearby swatches
+  const nearby   = sampleNearbyColors(sx, sy);
+  const container = document.getElementById('epSwatches');
+  container.innerHTML = '';
+  nearby.forEach(col => {
+    const sw = document.createElement('div');
+    sw.className = 'ep-swatch' + (col === centerCol ? ' selected' : '');
+    sw.style.background = col;
+    sw.style.boxShadow  = col === '#ffffff' ? '0 0 0 1px #555 inset' : 'none';
+    // Tap a swatch to pick that specific color immediately
+    sw.addEventListener('touchstart', ev => {
+      ev.stopPropagation();
+      lastPickedColor = col;
+      setColor(col, 'custom');
+      toggleEyedropper();
+    }, { passive: true });
+    container.appendChild(sw);
+  });
+}
+
+function commitEyedrop(sx, sy) {
+  // Pick exact color at release point
+  const col = pickColorAt(sx, sy);
+  lastPickedColor = col;
+  setColor(col, 'custom');
+  toggleEyedropper();
+}
+
+// ── HISTORY (unlimited) ───────────────────────────────────
+function saveHistory() {
+  if (activeIdx < 0) return;
+  const e = images[activeIdx];
+  ctx.globalAlpha = 1;   // ensure clean snapshot
+  e.history.splice(e.histIdx + 1);
+  e.history.push(ctx.getImageData(0, 0, c.width, c.height));
+  e.histIdx = e.history.length - 1;
+  updateUndoInfo();
+}
+
+function undo() {
+  if (activeIdx < 0) return;
+  const e = images[activeIdx];
+  if (e.histIdx <= 0) return;
+  e.histIdx--;
+  ctx.globalAlpha = 1;
+  ctx.putImageData(e.history[e.histIdx], 0, 0);
+  updateUndoInfo();
+}
+
+function redo() {
+  if (activeIdx < 0) return;
+  const e = images[activeIdx];
+  if (e.histIdx >= e.history.length - 1) return;
+  e.histIdx++;
+  ctx.globalAlpha = 1;
+  ctx.putImageData(e.history[e.histIdx], 0, 0);
+  updateUndoInfo();
+}
+
+function updateUndoInfo() {
+  if (activeIdx < 0) { document.getElementById('undoInfo').textContent = '–'; return; }
+  const e = images[activeIdx];
+  document.getElementById('undoInfo').textContent = `${e.histIdx}/${e.history.length - 1}`;
+  document.getElementById('btnUndo').disabled = e.histIdx <= 0;
+  document.getElementById('btnRedo').disabled = e.histIdx >= e.history.length - 1;
+}
+
+// ── MODE ──────────────────────────────────────────────────
+const hintMap = {
+  draw: '✏️ Coret — cubit 2 jari zoom bebas',
+  zoom: '🔍 Zoom — 1 jari geser · cubit zoom'
+};
+function setMode(m) {
+  mode = m;
+  document.getElementById('btn-draw').classList.toggle('active', m === 'draw');
+  document.getElementById('btn-zoom').classList.toggle('active', m === 'zoom');
+  c.style.cursor = m === 'draw' ? 'crosshair' : 'grab';
+  if (!eyedropperOn) document.getElementById('hint').textContent = hintMap[m];
+}
+
+// ── COLOR / SIZE / OPACITY ────────────────────────────────
+function setColor(col, key) {
+  color = col;
+  activeColorKey = key;
+  ['white','black','custom'].forEach(k =>
+    document.getElementById('cb-' + k)?.classList.toggle('active', k === key)
+  );
+  document.getElementById('cb-custom').style.background = lastPickedColor;
+  updateBrushPreview();
+}
+
+function pickCustom() {
+  if (activeColorKey === 'custom') return; // already active
+  setColor(lastPickedColor, 'custom');
+}
+
+function updateBrush() {
+  brushSize    = parseInt(document.getElementById('sizeSlider').value);
+  brushOpacity = parseInt(document.getElementById('opacitySlider').value) / 100;
+  document.getElementById('sizeVal').textContent    = brushSize;
+  document.getElementById('opacityVal').textContent = Math.round(brushOpacity * 100) + '%';
+  updateBrushPreview();
+}
+
+function updateBrushPreview() {
+  const dot = document.getElementById('brushDot');
+  const sz  = Math.min(brushSize, 34);
+  dot.style.width   = sz + 'px';
+  dot.style.height  = sz + 'px';
+  dot.style.background = color;
+  dot.style.opacity    = brushOpacity;
+  dot.style.boxShadow  = color === '#ffffff' ? '0 0 0 1px #666' : 'none';
+}
+
+// ── SAVE ──────────────────────────────────────────────────
+function saveCurrent() {
+  if (activeIdx < 0) { alert('Buka gambar dulu!'); return; }
+  ctx.globalAlpha = 1;
+  const e = images[activeIdx];
+  e.history[e.histIdx] = ctx.getImageData(0, 0, c.width, c.height);
+  const a = document.createElement('a');
+  a.href = c.toDataURL('image/png');
+  a.download = e.name + '_coret.png';
+  a.click();
+}
+
+async function saveAllZip() {
+  if (!images.length) { alert('Buka gambar dulu!'); return; }
+  if (activeIdx >= 0) {
+    ctx.globalAlpha = 1;
+    const e = images[activeIdx];
+    e.history[e.histIdx] = ctx.getImageData(0, 0, c.width, c.height);
+  }
+  showLoading('Membuat ZIP...', 0);
+  const files = [];
+  for (let i = 0; i < images.length; i++) {
+    showLoading(`Mengemas ${i+1}/${images.length}…`, (i / images.length) * 100);
+    const entry = images[i];
+    const tmp   = document.createElement('canvas');
+    tmp.width   = entry.offCanvas.width;
+    tmp.height  = entry.offCanvas.height;
+    tmp.getContext('2d').putImageData(entry.history[entry.histIdx], 0, 0);
+    const blob = await new Promise(res => tmp.toBlob(res, 'image/png'));
+    files.push({ name: entry.name + '_coret.png', blob });
+    await new Promise(r => setTimeout(r, 0));
+  }
+  showLoading('Mengemas ZIP…', 95);
+  const zipBlob = await MiniZip.build(files);
+  hideLoading();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(zipBlob);
+  a.download = 'hasil-coret.zip';
+  a.click();
+}
+
+// ── LOADING ───────────────────────────────────────────────
+function showLoading(txt, pct) {
+  document.getElementById('loadingOverlay').style.display = 'flex';
+  document.getElementById('loadingTxt').textContent = txt;
+  document.getElementById('loadingBar').style.width = pct + '%';
+}
+function hideLoading() {
+  document.getElementById('loadingOverlay').style.display = 'none';
+}
+
+// ── INIT ──────────────────────────────────────────────────
+setMode('draw');
+updateBrushPreview();
+updateUndoInfo();
+updateNav();
+
+// ── PERINGATAN SAAT TUTUP / REFRESH ──────────────────────
+// Tandai "dirty" setiap kali ada coretan baru tersimpan ke history
+let isDirty = false;
+
+const _origSaveHistory = saveHistory;
+// Patch saveHistory untuk set dirty flag
+// (override setelah definisi asli)
+const _saveHistoryOrig = saveHistory;
+window._patchedSave = function() {
+  _saveHistoryOrig();
+  if (activeIdx >= 0) isDirty = true;
+};
+
+// Ganti referensi saveHistory di startDraw dengan versi patched
+// Cara terbaik: override via wrapper
+(function() {
+  const origStart = startDraw;
+  window.startDraw = function(sx, sy) {
+    origStart(sx, sy);
+    isDirty = true;
+  };
+})();
+
+// Reset dirty setelah download berhasil
+const _origSaveCurrent = saveCurrent;
+window.saveCurrent = function() {
+  _origSaveCurrent();
+  // Anggap user sudah "save", reset dirty untuk gambar ini
+  isDirty = false;
+};
+const _origSaveAllZip = saveAllZip;
+window.saveAllZip = async function() {
+  await _origSaveAllZip();
+  isDirty = false;
+};
+
+window.addEventListener('beforeunload', e => {
+  if (isDirty && images.length > 0) {
+    e.preventDefault();
+    e.returnValue = 'Ada coretan yang belum disimpan. Yakin mau keluar?';
+    return e.returnValue;
+  }
+});
+</script>
+
+<script>
+// ── PWA: Register Service Worker ──────────────────────────
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js')
+      .then(reg => console.log('[PWA] SW registered:', reg.scope))
+      .catch(err => console.warn('[PWA] SW failed:', err));
+  });
+}
+
+// ── PWA: Install prompt ────────────────────────────────────
+let deferredInstallPrompt = null;
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  // Tampilkan banner install kalau belum standalone
+  if (!window.matchMedia('(display-mode: standalone)').matches) {
+    showInstallBanner();
+  }
+});
+
+function showInstallBanner() {
+  const banner = document.createElement('div');
+  banner.id = 'pwa-banner';
+  banner.style.cssText = `
+    position:fixed;bottom:0;left:0;right:0;z-index:9999;
+    background:#1a1a1a;border-top:2px solid #e8e800;
+    display:flex;align-items:center;gap:10px;padding:12px 16px;
+    font-family:system-ui,sans-serif;
+  `;
+  banner.innerHTML = \`
+    <span style="font-size:22px">📲</span>
+    <div style="flex:1">
+      <div style="color:#e8e800;font-size:13px;font-weight:700">Instal Coret Gambar</div>
+      <div style="color:#aaa;font-size:11px">Tambahkan ke layar utama — bisa offline!</div>
+    </div>
+    <button id="pwa-install-btn" style="
+      background:#e8e800;color:#111;border:none;border-radius:8px;
+      padding:8px 14px;font-size:12px;font-weight:700;cursor:pointer;
+      flex-shrink:0;
+    ">Instal</button>
+    <button id="pwa-dismiss-btn" style="
+      background:transparent;color:#555;border:none;font-size:20px;
+      cursor:pointer;padding:4px;flex-shrink:0;line-height:1;
+    ">✕</button>
+  \`;
+  document.body.appendChild(banner);
+
+  document.getElementById('pwa-install-btn').addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    const { outcome } = await deferredInstallPrompt.userChoice;
+    console.log('[PWA] Install outcome:', outcome);
+    deferredInstallPrompt = null;
+    banner.remove();
+  });
+
+  document.getElementById('pwa-dismiss-btn').addEventListener('click', () => {
+    banner.remove();
+  });
+}
+
+// Kalau sudah standalone (sudah diinstal), sembunyikan banner
+window.addEventListener('appinstalled', () => {
+  const banner = document.getElementById('pwa-banner');
+  if (banner) banner.remove();
+  console.log('[PWA] App installed!');
+});
+</script>
+</body>
+</html>
